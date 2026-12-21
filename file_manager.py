@@ -662,13 +662,15 @@ class FileManager(QObject):
         self.current_sort, self.sorting_in_progress, self.current_ascending, self.model = "name", False, True, None
 
         def helper():
+            self.parent.viewer.update_stats()
+            if not self.directory_path: return
             if not hasattr(self, "osd_notification"):
                 from misc import OSDNotification
                 self.osd_notification = OSDNotification(parent.viewer)
                 self.osd_notification.show_message(os.path.basename(self.directory_path))
             else:
                 self.osd_notification.show_message(os.path.basename(self.directory_path))
-            self.parent.viewer.update_stats()
+            
             
         self.directory_loaded.connect(helper)
 
@@ -808,7 +810,7 @@ class FileManager(QObject):
                     if os.path.isfile(e):
                         ext = os.path.splitext(e)[1].lower()
                         if ext in VALID_EXT:
-                            files.append(FileInfo(e.path, ext))
+                            files.append(FileInfo(e, ext))
 
                 self.image_files = self.sort_files(files)
                 
@@ -920,6 +922,8 @@ class FileManager(QObject):
 
     def remove_items(self, file_paths: list[str]):
         to_remove = [p for p in file_paths if p in self.path_to_index]
+        self.parent.gallery_widget.canvas.cancel_animations_for_paths(file_paths, evict_cache=True)
+        
         if not to_remove: return
         indices_to_remove = sorted([self.path_to_index[p] for p in to_remove], reverse=True)
         removed_set = set(indices_to_remove)
@@ -1085,6 +1089,9 @@ class FileManager(QObject):
                     self.undo_stack.append(('move', dest, path, self.path_to_index.get(path, -1)))
                 except Exception as e: print(f"Move failed: {e}")
             if success: self.remove_items(success)
+        if hasattr(self.parent, "gallery_widget") and self.parent.gallery_widget:
+            self.parent.gallery_widget.canvas.cancel_animations_for_paths(file_paths, evict_cache=True)
+
         self.parent.viewer._cleanup_media()
         QTimer.singleShot(0, lambda: helper(destination_path, file_paths))
 
@@ -1098,9 +1105,15 @@ class FileManager(QObject):
                 flags.append(b'\x02\x00\x00\x00')
                 mime.setData("Preferred DropEffect", flags)
             QApplication.clipboard().setMimeData(mime)
+
+        if cut and hasattr(self.parent, "gallery_widget") and self.parent.gallery_widget:
+            paths = [self.image_files[idx].path for idx in indexes if 0 <= idx < len(self.image_files)]
+            self.parent.gallery_widget.canvas.cancel_animations_for_paths(paths, evict_cache=False)
+
         if not indexes and self.active_index != -1: indexes = {self.active_index}
         if cut: self.selected_indices = indexes # so when select_all toggles, it can deactivate the cut.
-        if self.active_index in indexes: self.parent.viewer._cleanup_media(freeze=True)
+        if self.active_index in indexes: 
+            self.parent.viewer._cleanup_media(freeze=True)
         QTimer.singleShot(0, lambda: helper(indexes, cut))
 
     def copy_paths_to_clipboard(self, indexes=None, path=None):
@@ -1145,9 +1158,10 @@ class FileManager(QObject):
         self.parent.viewer._cleanup_media()
         if indexes is None and self.image_files:
             indexes = self.selected_indices if self.active_index != -1 and self.active_index in self.selected_indices else [self.active_index]
-            for idx in indexes:
-                path = self.image_files[idx].path
+            paths = [x.path for x in self.image_files]
+            for path in [x.path for x in self.image_files]:
                 self.parent.gallery_widget.canvas._stop_movie(path)
+            self.parent.gallery_widget.canvas.cancel_animations_for_paths(paths, evict_cache=True)
         QTimer.singleShot(0, lambda: helper(indexes))
 
     def rename(self, index=None):

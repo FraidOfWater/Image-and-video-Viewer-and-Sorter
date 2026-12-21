@@ -2,6 +2,7 @@ pyqt6
 av
 numpy
 send2trash
+pywin32
 winshell
 pillow
 watchfiles

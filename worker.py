@@ -203,6 +203,8 @@ class AnimationSignals(QObject):
     frames_ready = pyqtSignal(str, list, int, bool)
     cancelled = pyqtSignal(str)
 
+import threading
+
 class AnimationFrameWorker(QRunnable):
     def __init__(
         self,
@@ -215,6 +217,7 @@ class AnimationFrameWorker(QRunnable):
         max_frames: int,
         target_fps: float,
         batch_emit_size: int = 12,
+        cancel_event: threading.Event | None = None,
     ):
         super().__init__()
         self.file_path = file_path
@@ -225,6 +228,10 @@ class AnimationFrameWorker(QRunnable):
         self.max_frames = max_frames
         self.target_fps = target_fps
         self.batch_emit_size = max(1, batch_emit_size)
+        self.cancel_event = cancel_event or threading.Event()
+
+    def _is_cancelled(self) -> bool:
+        return self.cancel_event.is_set() or not self.is_valid(self.file_path)
 
     def _fit_pil(self, pil_img: Image.Image) -> Image.Image:
         rgba = pil_img.convert("RGBA") if pil_img.mode != "RGBA" else pil_img
@@ -290,7 +297,7 @@ class AnimationFrameWorker(QRunnable):
 
                     decoded_idx = 0
                     for frame in container.decode(stream):
-                        if not self.is_valid(self.file_path):
+                        if self._is_cancelled():
                             self.signals.cancelled.emit(self.file_path)
                             return
                         if decoded_idx % stride == 0:
@@ -323,7 +330,7 @@ class AnimationFrameWorker(QRunnable):
                     )
 
                     for i in range(0, n_frames, stride):
-                        if not self.is_valid(self.file_path):
+                        if self._is_cancelled():
                             self.signals.cancelled.emit(self.file_path)
                             return
 

@@ -300,6 +300,7 @@ class ApplicationWindow(FramelessWindow):
         )
         if tray_active:
             event.ignore()
+            self.viewer._cleanup_media(freeze=True)
             self.hide()
             return
 
@@ -315,6 +316,7 @@ class ApplicationWindow(FramelessWindow):
             self.tray_controller.stop()
             self.tray_controller = None
         self.close()
+        QApplication.quit()
 
     def _init_tray(self):
         if self.tray_controller is not None:
@@ -422,7 +424,8 @@ class ApplicationWindow(FramelessWindow):
         self.gallery_widget.canvas.update()
 
     def toggle_animation_smoothing(self, state):
-        self.gallery_widget.canvas.animation_smoothing = state
+        if hasattr(self, "gallery_widget") and self.gallery_widget is not None:
+            self.gallery_widget.canvas.animation_smoothing = state
 
     def toggle_gal_header(self, state):
         if self.settings.value("gallery_style") != "Dock": return
