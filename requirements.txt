@@ -5,3 +5,5 @@ send2trash
 winshell
 pillow
 watchfiles
+# pip3 install torch --index-url https://download.pytorch.org/whl/cu135
+# pip install ultralytics
