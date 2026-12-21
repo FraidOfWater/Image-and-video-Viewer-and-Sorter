@@ -404,7 +404,7 @@ class ApplicationWindow(FramelessWindow):
             self.gallery_dock.setAllowedAreas(Qt.DockWidgetArea.AllDockWidgetAreas)
             self.gallery_widget = ResponsiveGalleryWindow(self.file_manager)
             self.gallery_dock.setWidget(self.gallery_widget)
-            self.toggle_floating(self.settings.value("gallery_style", "Dock"))
+            self.toggle_floating(self.settings.value("gallery_style", "File explorer"))
             self.gallery_widget.canvas.size_changed.connect(self.size_changed.emit)
             self.thumbnail_size_changed.connect(lambda size: self.gallery_widget.canvas.resize_thumbnails(size=size))
             self.font_changed.connect(self.gallery_widget.canvas.change_font)

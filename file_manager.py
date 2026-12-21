@@ -93,7 +93,7 @@ class Sorts:
             if ext in CONFIGURATION.Paths.VIDEO_EXTENSIONS:
                 with av.open(file_path) as container:
                     stream = container.streams.video[0] if container.streams.video else None
-                    if stream: width, height = (stream.width, stream.height)
+                    if stream: width, height = (stream.cctx.width, stream.cctx.width)
                     else: return 0
             else:
                 from PyQt6.QtGui import QImageReader
@@ -225,10 +225,10 @@ class Sorts:
         if obj.ext in CONFIGURATION.Paths.VIDEO_EXTENSIONS:
             try:
                 import av
-                with av.open(obj.path, metadata_errors='ignore') as container:
+                with av.open(obj.path) as container:
                     if container.streams.video:
                         stream = container.streams.video[0]
-                        stream.thread_count = 0
+                        stream.cctx.thread_count = 0
                         target_sec = 1.5
                         if stream.duration and stream.time_base:
                             dur = float(stream.duration * stream.time_base)
@@ -787,6 +787,12 @@ class FileManager(QObject):
                 self._rebuild_index_map()
                 self.active_index = self.path_to_index[path.path]
                 self.directory_loaded.emit(self.active_index)
+            sort_by = self.parent.settings.value("sort_method", "name", type=str).lower()
+            if sort_by in ("aspect ratio", "histogram", "similarity", "prediction"):
+                if not hasattr(self, "osd_notification"):
+                    from misc import OSDNotification
+                    self.osd_notification = OSDNotification(self.parent.viewer)
+                self.osd_notification.show_message("Sorting...")
             threading.Thread(target=helper, daemon=True).start()
 
     def scan_directory(self, path="", update_viewer=False, premade_list=None, initial_path=None, force_active=None):
@@ -842,9 +848,10 @@ class FileManager(QObject):
             self.directory_loaded.emit(self.active_index)
             if update_viewer: self.active_changed.emit(self.active_index)
             else: self.load_neighbours.emit(self.active_index)
-
+ 
         self.directory_path = path
         threading.Thread(target=scan, daemon=True).start()
+        
         if not premade_list:
             self.start_watching(path)
         else:

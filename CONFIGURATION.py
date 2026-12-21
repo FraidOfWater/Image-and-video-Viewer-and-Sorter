@@ -1,6 +1,8 @@
 # TODO: Navigation by controller.
 # TODO: Transparency in Linux. Trash safety in linux. (does it work?)
 
+# To reduce undo lag for prediction, we could save pos to undo cache, and restore from there.
+
 import os
 
 class Icons:
@@ -58,7 +60,7 @@ class Paths:
     WEIGHTS_REL_PATH = os.path.join("train", "weights", "best.pt")
 
     VIDEO_EXTENSIONS = {".m4v", ".mkv", ".mov", ".mp4", ".webm", ".avi"}
-    IMAGE_EXTENSIONS = {".avif", ".dds", ".gif", ".jfif", ".jpeg", ".jpg", ".png", ".psd", ".svg", ".tif", ".webp"}
+    IMAGE_EXTENSIONS = {".avif", ".dds", ".gif", ".jfif", ".jpeg", ".jpg", ".png", ".psd", ".tif", ".webp"} # .svg
     VALID_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
     ANIMATED_EXTENSIONS = {".gif", ".webp", ".m4v", ".mkv", ".mov", ".mp4", ".webm", ".avi"}
 
