@@ -1,0 +1,7 @@
+pyqt6
+av
+numpy
+send2trash
+winshell
+pillow
+watchfiles
