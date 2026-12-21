@@ -1,4 +1,4 @@
-import os, math, collections
+import os, math, collections, threading
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot, QRect, QSize, QPoint, QThreadPool, QMimeData, QUrl
 from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget, QDockWidget, QMenu, QDialog, QColorDialog, QDoubleSpinBox, QFormLayout, QPushButton, QScrollBar, QBoxLayout, QScrollArea, QVBoxLayout
 from PyQt6.QtGui import QPixmap, QPainter, QFontMetrics, QColor, QPen, QDrag, QCursor, QFont, QShortcut, QKeySequence, QMovie, QRegion
@@ -341,6 +341,10 @@ class GalleryCanvas(QWidget):
         visible_set.add(file_path)
         self._evict_anim_cache_if_needed(visible_set)
 
+        norm_path = self._norm_anim_path(file_path)
+        cancel_event = threading.Event()
+        self.anim_cancel_events[norm_path] = cancel_event
+
         self.anim_pending.add(file_path)
         target_qsize = QSize(
             self.item_width + self.THUMB_SIZE_CORRECTION,
@@ -354,23 +358,9 @@ class GalleryCanvas(QWidget):
             generation=self.generation,
             max_frames=CONFIGURATION.Paths.ANIM_FRAME_CAP,
             target_fps=CONFIGURATION.Paths.ANIM_TARGET_FPS,
+            cancel_event=cancel_event,
         )
         self.anim_thread_pool.start(worker, priority=priority)
-
-    def _init_animation_system(self):
-        self.anim_thread_pool = QThreadPool(self)
-        self.anim_thread_pool.setMaxThreadCount(2)
-
-        self.anim_signals = AnimationSignals()
-        self.anim_signals.frames_ready.connect(self.on_animation_frames_ready)
-        self.anim_signals.cancelled.connect(self.on_animation_cancelled)
-
-        self.anim_cache = collections.OrderedDict()
-        self.anim_pending = set()
-        self._last_anim_tick_ms = None
-
-        self._global_anim_timer = QTimer(self, interval=33)
-        self._global_anim_timer.timeout.connect(self._on_global_animation_tick)
 
     def sync_visible_animations(self, visible_paths):
         raw_anim = self.fm.parent.settings.value("animate_gifs", True)
@@ -417,18 +407,6 @@ class GalleryCanvas(QWidget):
         visible_paths = [self.fm.image_files[idx].path for idx in ordered_indices]
         self.sync_visible_animations(visible_paths)
 
-
-    def _reset_animation_state(self, *, clear_pool: bool = True):
-        if clear_pool and hasattr(self, "anim_thread_pool"):
-            self.anim_thread_pool.clear()
-        if hasattr(self, "anim_pending"):
-            self.anim_pending.clear()
-        if hasattr(self, "anim_cache"):
-            self.anim_cache.clear()
-        self._last_anim_tick_ms = None
-        if hasattr(self, "_global_anim_timer"):
-            self._global_anim_timer.stop()
-
     def _total_cached_anim_frames(self) -> int:
         return sum(len(entry["frames"]) for entry in self.anim_cache.values())
 
@@ -452,37 +430,110 @@ class GalleryCanvas(QWidget):
         return max(0, self.visible_start_idx - self.BUFFER_COUNT) <= idx <= self.visible_end_idx + self.BUFFER_COUNT
 
     @pyqtSlot(str, list, int, bool)
-    def on_animation_frames_ready(self, file_path: str, qimage_batches: list, generation: int, is_complete: bool):
+    def on_animation_frames_ready(
+        self,
+        file_path: str,
+        qimage_batches: list,
+        generation: int,
+        is_complete: bool,
+    ):
         if generation != self.generation:
             return
-        if is_complete:
+
+        norm_path = self._norm_anim_path(file_path)
+        cancel_event = self.anim_cancel_events.get(norm_path)
+        if cancel_event is not None and cancel_event.is_set():
             self.anim_pending.discard(file_path)
-        
+            self.anim_pending.discard(norm_path)
+            return
+
+        converted = [
+            (QPixmap.fromImage(qimg), delay_ms)
+            for qimg, delay_ms in (qimage_batches or [])
+            if qimg is not None and not qimg.isNull()
+        ]
+
         entry = self.anim_cache.get(file_path)
-        if entry is None:
-            entry = {"frames": [], "idx": 0, "accum_ms": 0, "complete": False}
-            self.anim_cache[file_path] = entry
+        if converted:
+            if entry is None:
+                entry = {
+                    "frames": [],
+                    "idx": 0,
+                    "accum_ms": 0,
+                    "complete": False,
+                }
+                self.anim_cache[file_path] = entry
+            entry["frames"].extend(converted)
+            self.anim_cache.move_to_end(file_path)
 
-        for qimg, delay_ms in qimage_batches:
-            if len(entry["frames"]) >= CONFIGURATION.Paths.ANIM_FRAME_CAP:
-                break
-            if not qimg.isNull():
-                entry["frames"].append((QPixmap.fromImage(qimg), delay_ms))
+            visible_set = self._visible_path_set()
+            visible_set.add(file_path)
+            self._evict_anim_cache_if_needed(visible_set)
 
-        entry["complete"] = is_complete or len(entry["frames"]) >= CONFIGURATION.Paths.ANIM_FRAME_CAP
-        self.anim_cache.move_to_end(file_path)
+        if is_complete:
+            if entry is not None:
+                entry["complete"] = True
+            self.anim_pending.discard(file_path)
+            self.anim_pending.discard(norm_path)
+            self.anim_cancel_events.pop(norm_path, None)
 
-        visible_set = self._visible_path_set()
-        self._evict_anim_cache_if_needed(visible_set)
-
-        if self.anim_cache and not self._global_anim_timer.isActive():
+        # Start the global tick timer once at least one multi-frame entry is cached
+        if (
+            self.isVisible()
+            and not self._global_anim_timer.isActive()
+            and any(len(e["frames"]) > 1 for e in self.anim_cache.values())
+        ):
             import time
             self._last_anim_tick_ms = int(time.monotonic() * 1000)
             self._global_anim_timer.start()
 
+        idx = self.fm.path_to_index.get(file_path, -1)
+        if self.visible_start_idx <= idx <= self.visible_end_idx:
+            rect = self._card_viewport_rect_for_index(idx)
+            if rect.isValid():
+                self.update(rect)
+            else:
+                self.update()
+
     @pyqtSlot(str)
     def on_animation_cancelled(self, file_path: str):
+        norm_path = self._norm_anim_path(file_path)
         self.anim_pending.discard(file_path)
+        self.anim_pending.discard(norm_path)
+        self.anim_cancel_events.pop(norm_path, None)
+
+    def _reset_animation_state(self, *, clear_pool: bool = True):
+        if hasattr(self, "anim_cancel_events"):
+            for ev in self.anim_cancel_events.values():
+                ev.set()
+            self.anim_cancel_events.clear()
+        if clear_pool and hasattr(self, "anim_thread_pool"):
+            self.anim_thread_pool.clear()
+        if hasattr(self, "anim_pending"):
+            self.anim_pending.clear()
+        if hasattr(self, "anim_cache"):
+            self.anim_cache.clear()
+        self._last_anim_tick_ms = None
+        if hasattr(self, "_global_anim_timer"):
+            self._global_anim_timer.stop()
+
+    @pyqtSlot(str)
+    def on_item_removed(self, file_path: str):
+        norm_path = self._norm_anim_path(file_path)
+        ev = self.anim_cancel_events.pop(norm_path, None)
+        if ev is not None:
+            ev.set()
+        self.anim_pending.discard(file_path)
+        self.anim_pending.discard(norm_path)
+        self.anim_cache.pop(file_path, None)
+        self.anim_cache.pop(norm_path, None)
+        self.cache.pop(file_path, None)
+        self.pending_requests.discard(file_path)
+        if file_path in self._pending_movie_paths:
+            self._pending_movie_paths = collections.deque(
+                p for p in self._pending_movie_paths if p != file_path
+            )
+        self.update_visible_animations()
 
     def _visible_path_set(self) -> set[str]:
         start, end = self.get_visible_range()
@@ -819,17 +870,6 @@ class GalleryCanvas(QWidget):
     def on_files_changed(self):
         self.update_visible_animations()
         self.update_scroll_limits(); self.update_viewport_loads(); self.update()
-
-    @pyqtSlot(str)
-    def on_item_removed(self, file_path: str):
-        self.anim_cache.pop(file_path, None)
-        self.cache.pop(file_path, None)
-        self.pending_requests.discard(file_path)
-        if file_path in self._pending_movie_paths:
-            self._pending_movie_paths = collections.deque(
-                p for p in self._pending_movie_paths if p != file_path
-            )
-        self.update_visible_animations()
 
     def hideEvent(self, event):
         if hasattr(self, "_global_anim_timer"):
@@ -1479,6 +1519,74 @@ class GalleryCanvas(QWidget):
                     self.fm.set_active_index(index)
         super().mousePressEvent(event)
 
+    @staticmethod
+    def _norm_anim_path(file_path: str) -> str:
+        return os.path.normcase(os.path.abspath(file_path))
+
+    def _init_animation_system(self):
+        self.anim_thread_pool = QThreadPool(self)
+        self.anim_thread_pool.setMaxThreadCount(2)
+
+        self.anim_signals = AnimationSignals()
+        self.anim_signals.frames_ready.connect(self.on_animation_frames_ready)
+        self.anim_signals.cancelled.connect(self.on_animation_cancelled)
+
+        self.anim_cache = collections.OrderedDict()
+        self.anim_pending = set()
+        self.anim_cancel_events: dict[str, threading.Event] = {}
+        self._last_anim_tick_ms = None
+
+        self._global_anim_timer = QTimer(self, interval=33)
+        self._global_anim_timer.timeout.connect(self._on_global_animation_tick)
+
+    def cancel_animations_for_paths(
+        self,
+        paths,
+        *,
+        evict_cache: bool = False,
+        bump_generation: bool = False,
+    ):
+        if not paths:
+            return
+
+        if bump_generation:
+            self.generation += 1
+
+        norm_paths = [self._norm_anim_path(p) for p in paths if p]
+        if not norm_paths:
+            return
+
+        norm_set = set(norm_paths)
+
+        # Signal any in-flight AnimationFrameWorker threads for these paths to stop
+        for norm in norm_set:
+            ev = self.anim_cancel_events.pop(norm, None)
+            if ev is not None:
+                ev.set()
+            self.anim_pending.discard(norm)
+            self.anim_pending.discard(norm)
+
+        # Also discard raw paths in case anything inserted unnormalized keys
+        for raw in paths:
+            self.anim_pending.discard(raw)
+            self._stop_movie(raw)
+            if evict_cache:
+                self.anim_cache.pop(raw, None)
+
+        if evict_cache:
+            for norm in list(self.anim_cache.keys()):
+                if self._norm_anim_path(norm) in norm_set:
+                    self.anim_cache.pop(norm, None)
+
+        # Drop any queued (not-yet-started) runnables in the pool
+        self.anim_thread_pool.clear()
+
+        if not self.anim_cache:
+            self._global_anim_timer.stop()
+            self._last_anim_tick_ms = None
+
+        self.update()
+
     def mouseMoveEvent(self, event):
         pos = event.position().toPoint()
         self.last_pos = pos
@@ -1501,8 +1609,34 @@ class GalleryCanvas(QWidget):
                             )
                         )
 
-                    drop_action = drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
-                    self._cleanup_drag_state()  # sets self.drag_start_pos = None, self.drag_start_index = -1
+                    viewer = getattr(self.fm.parent, "viewer", None)
+                    viewer_snap = None
+                    if (
+                        viewer is not None
+                        and getattr(viewer, "current_image_path", "")
+                        and os.path.normcase(os.path.abspath(viewer.current_image_path))
+                        == os.path.normcase(file_path)
+                        and hasattr(viewer, "_freeze_for_drag_out")
+                    ):
+                        viewer_snap = viewer._freeze_for_drag_out()
+
+                    self.cancel_animations_for_paths([file_path], evict_cache=False, bump_generation=False)
+                    if hasattr(self, "anim_thread_pool"):
+                        self.anim_thread_pool.waitForDone(250)
+
+                    # Drop queued ThumbnailWorker tasks so they don't race a move
+                    self.generation += 1
+                    self.thread_pool.clear()
+                    self.pending_requests.clear()
+
+                    try:
+                        drop_action = drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
+                    finally:
+                        self._cleanup_drag_state()
+                        if viewer_snap is not None and hasattr(viewer, "_thaw_after_drag_out"):
+                            viewer._thaw_after_drag_out(viewer_snap)
+                        self.update_viewport_loads()
+
                     self._reconcile_moved_paths([file_path], drop_action)
                     self.update_visible_animations()
                     return
@@ -1521,6 +1655,7 @@ class GalleryCanvas(QWidget):
 
         if self.update_hover_index():
             self.update()
+
 
     def update_hover_index(self) -> bool:
         if self.last_pos is None:

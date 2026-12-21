@@ -356,10 +356,46 @@ class ViewerWidget(QGraphicsView):
         self.media_player.durationChanged.connect(lambda dur: (helper(dur), vc.timeline.setMaximum(dur), vc.timeline.setValue(0)) if dur > 0 else vc.hide())
         self.media_player.positionChanged.connect(lambda pos: (helper2(pos), vc.timeline.setValue(pos) if not vc.timeline.isSliderDown() else None))
 
+    def _release_movie_handle(self, keep_frame: bool = False):
+        """Stops and detaches QMovie so Windows drops its file handle; optionally returns a frame."""
+        snapshot = None
+        if self.movie is not None:
+            movie = self.movie
+            self.movie = None
+            frame_pix = movie.currentPixmap() if keep_frame else None
+            snapshot = {
+                "movie_path": movie.fileName(),
+                "movie_frame": movie.currentFrameNumber(),
+                "frame_pix": frame_pix if (frame_pix and not frame_pix.isNull()) else None,
+            }
+            try:
+                movie.stop()
+                movie.setFileName("")
+            except RuntimeError:
+                pass
+            if self.scene is not None:
+                for item in self.scene.items():
+                    widget = item.widget() if hasattr(item, "widget") else None
+                    if widget is not None:
+                        for lbl in widget.findChildren(QLabel):
+                            lbl.setMovie(None)
+            movie.deleteLater()
+        return snapshot
+
     def _cleanup_media(self, clear_source=True, clear_output=True, freeze=False):
         self.current_rotation, self.is_flipped_horizontally, self.is_flipped_vertically, self.duration = 0, False, False, 0
-        if self.movie:
-            self.movie.stop(); #self.movie.deleteLater(); self.movie = None
+
+        freeze_pix = None
+        if freeze:
+            if isinstance(self.image_item, QGraphicsPixmapItem) and not self.image_item.pixmap().isNull():
+                freeze_pix = self.image_item.pixmap()
+            elif self.mipmaps and not self.mipmaps[0].isNull():
+                freeze_pix = self.mipmaps[0]
+
+        movie_snap = self._release_movie_handle(keep_frame=freeze and freeze_pix is None)
+        if freeze and freeze_pix is None and movie_snap and movie_snap.get("frame_pix") is not None:
+            freeze_pix = movie_snap["frame_pix"]
+
         if self.media_player:
             if not freeze and self.media_player.playbackState() != self.media_player.PlaybackState.StoppedState:
                 self.media_player.stop()
@@ -368,8 +404,183 @@ class ViewerWidget(QGraphicsView):
             if clear_source:
                 self.media_player.setSource(QUrl())
             self.image_item = None
-        if self.video_controls: self.video_controls.hide()
 
+        if freeze and freeze_pix is not None and self.scene is not None:
+            self.scene.clear()
+            freeze_item = QGraphicsPixmapItem(freeze_pix)
+            self.scene.addItem(freeze_item)
+            self.image_item = freeze_item
+            self.apply_fit_mode()
+
+        if self.video_controls:
+            self.video_controls.hide()
+
+    def _freeze_for_drag_out(self):
+        snapshot = {
+            "was_video": self.is_video,
+            "was_playing": False,
+            "position_ms": 0,
+            "source": QUrl(),
+            "movie_was_running": False,
+            "froze_movie": False,
+            "movie_path": "",
+            "movie_frame": 0,
+            "freeze_item": None,
+        }
+
+        if self.movie is not None:
+            snapshot["movie_was_running"] = (self.movie.state() == QMovie.MovieState.Running)
+            snapshot["froze_movie"] = True
+            movie_snap = self._release_movie_handle(keep_frame=True)
+            frame_pix = None
+            if movie_snap:
+                snapshot["movie_path"] = movie_snap.get("movie_path", "")
+                snapshot["movie_frame"] = movie_snap.get("movie_frame", 0)
+                frame_pix = movie_snap.get("frame_pix")
+
+            self._cleanup_media(clear_source=True, clear_output=True, freeze=False)
+            if frame_pix and not frame_pix.isNull():
+                self.scene.clear()
+                freeze_item = QGraphicsPixmapItem(frame_pix)
+                self.scene.addItem(freeze_item)
+                self.image_item = freeze_item
+                snapshot["freeze_item"] = freeze_item
+                self.apply_fit_mode()
+            return snapshot
+
+        frame_pix = None
+        if isinstance(self.image_item, QGraphicsPixmapItem) and not self.image_item.pixmap().isNull():
+            frame_pix = self.image_item.pixmap()
+        elif self.mipmaps and not self.mipmaps[0].isNull():
+            frame_pix = self.mipmaps[0]
+
+        if self.media_player is not None:
+            snapshot["was_playing"] = (
+                self.media_player.playbackState() == self.media_player.PlaybackState.PlayingState
+            )
+            snapshot["position_ms"] = self.media_player.position()
+            snapshot["source"] = self.media_player.source()
+            if frame_pix is None:
+                sink = self.media_player.videoSink()
+                if sink is not None:
+                    vframe = sink.videoFrame()
+                    if vframe.isValid():
+                        qimg = vframe.toImage()
+                        if not qimg.isNull():
+                            frame_pix = QPixmap.fromImage(qimg)
+
+        if (frame_pix is None or frame_pix.isNull()) and self.current_image_path:
+            thumb_cache = getattr(self.fm, "thumbnail_cache", {}) or {}
+            cached = thumb_cache.get(self.current_image_path)
+            if cached and cached[0] and not cached[0].isNull():
+                frame_pix = cached[0]
+
+        self._cleanup_media(clear_source=True, clear_output=True, freeze=False)
+
+        if frame_pix and not frame_pix.isNull():
+            self.scene.clear()
+            freeze_item = QGraphicsPixmapItem(frame_pix)
+            self.scene.addItem(freeze_item)
+            self.image_item = freeze_item
+            snapshot["freeze_item"] = freeze_item
+            self.apply_fit_mode()
+
+        return snapshot
+
+    def _thaw_after_drag_out(self, snapshot):
+        active_path = os.path.abspath(self.current_image_path) if self.current_image_path else ""
+        if not active_path or not os.path.exists(active_path):
+            freeze_item = snapshot.get("freeze_item")
+            if freeze_item is not None and freeze_item.scene() is self.scene:
+                self.scene.removeItem(freeze_item)
+            return
+
+        if snapshot.get("was_video") and not snapshot["source"].isEmpty():
+            self._init_media_player()
+            self._detach_video_item()
+            self.scene.clear()
+
+            from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
+            from PyQt6.QtMultimedia import QMediaPlayer
+
+            video_item = QGraphicsVideoItem()
+            self.scene.addItem(video_item)
+            self.image_item = video_item
+            video_item.nativeSizeChanged.connect(self._on_video_native_size_changed)
+
+            target_pos = snapshot.get("position_ms", 0)
+            should_play = snapshot.get("was_playing", False)
+
+            def _on_status(status):
+                if status in (
+                    QMediaPlayer.MediaStatus.LoadedMedia,
+                    QMediaPlayer.MediaStatus.BufferedMedia,
+                ):
+                    try:
+                        self.media_player.mediaStatusChanged.disconnect(_on_status)
+                    except (RuntimeError, TypeError):
+                        pass
+                    if target_pos > 0:
+                        self.media_player.setPosition(target_pos)
+                    if should_play:
+                        self.media_player.play()
+
+            try:
+                self.media_player.mediaStatusChanged.disconnect()
+            except Exception:
+                pass
+            self.media_player.mediaStatusChanged.connect(_on_status)
+
+            self.media_player.setVideoOutput(video_item)
+            self.media_player.setSource(snapshot["source"])
+            self.set_fit_mode()
+            self._get_video_controls()
+            return
+
+        if snapshot.get("froze_movie"):
+            movie_path = snapshot.get("movie_path") or active_path
+            if not movie_path or not os.path.exists(movie_path):
+                self._release_movie_handle()
+                self.scene.clear()
+                self.image_item = None
+                return
+
+            self._release_movie_handle()
+            self.scene.clear()
+            self.movie = QMovie(movie_path)
+            self.movie.setCacheMode(QMovie.CacheMode.CacheAll)
+            self.movie.frameChanged.connect(self._frame_changed)
+
+            proxy_widget = QWidget()
+            proxy_widget.setStyleSheet("background: transparent;")
+            proxy_layout = QVBoxLayout(proxy_widget)
+            proxy_layout.setContentsMargins(0, 0, 0, 0)
+
+            movie_label = QLabel()
+            movie_label.setMovie(self.movie)
+            movie_label.setStyleSheet("background: transparent;")
+            proxy_layout.addWidget(movie_label)
+
+            self.image_item = self.scene.addWidget(proxy_widget)
+            reader = QImageReader(movie_path)
+            try:
+                movie_size = reader.size()
+                if movie_size.isValid():
+                    proxy_widget.resize(movie_size)
+                    self.scene.setSceneRect(0, 0, movie_size.width(), movie_size.height())
+            finally:
+                del reader
+
+            target_frame = snapshot.get("movie_frame", 0)
+            if target_frame > 0:
+                self.movie.jumpToFrame(target_frame)
+            if snapshot.get("movie_was_running"):
+                self.movie.start()
+            else:
+                self.movie.setPaused(True)
+            self.apply_fit_mode()
+            return
+            
     def _on_video_native_size_changed(self, size):
         QTimer.singleShot(0, lambda: self.update_res(qsize=size))
         if not size.isValid() or self.image_item is None: return
@@ -898,8 +1109,12 @@ class ViewerWidget(QGraphicsView):
                 )
             )
 
-        drop_action = drag.exec(Qt.DropAction.MoveAction)
-        self._cleanup_drag_states()
+        snapshot = self._freeze_for_drag_out()
+        try:
+            drop_action = drag.exec(Qt.DropAction.MoveAction | Qt.DropAction.CopyAction)
+        finally:
+            self._cleanup_drag_states()
+            self._thaw_after_drag_out(snapshot)
 
         # Only reconcile items that actually disappeared from disk
         def reconcile():
@@ -910,9 +1125,9 @@ class ViewerWidget(QGraphicsView):
                     removed_any = True
             if removed_any and self.current_image_path and not os.path.exists(self.current_image_path):
                 self._cleanup_media()
-
-        reconcile()
-        QTimer.singleShot(250, reconcile)
+        if drop_action == Qt.DropAction.MoveAction or any(not os.path.exists(p) for p in paths):
+            reconcile()
+            QTimer.singleShot(250, reconcile)
 
     def _reconcile_moved_paths(self, paths: list[str], drop_action: Qt.DropAction):
         def check():
