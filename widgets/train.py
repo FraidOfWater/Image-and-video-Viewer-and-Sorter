@@ -273,6 +273,7 @@ class FileSystemTree(QTreeWidget):
         # Automatically detects cross-platform root storage environments
         self.populate_roots()
         self.itemExpanded.connect(self.on_expand)
+        self.expand_saved_states()
 
         for i in range(self.topLevelItemCount()):
             item = self.topLevelItem(i)
@@ -305,6 +306,64 @@ class FileSystemTree(QTreeWidget):
                 with open(Paths.GUI_STATE_FILE, 'r') as f:
                     self.folder_states = json.load(f)
             except Exception as e: print(f"Failed to load states: {e}")
+
+    def expand_saved_states(self):
+        target_paths = set(os.path.dirname(p) for p, state in self.folder_states.items() if state in ("category", "exclude") and p)
+
+        if not target_paths: return
+        
+        self.blockSignals(True)
+        try:
+            for target_path in sorted(target_paths, key=lambda p: len(os.path.normpath(p))):
+                self._expand_to_path(target_path)
+        finally: self.blockSignals(False)
+
+    def _expand_to_path(self, target_path: str):
+        norm_target = os.path.normcase(os.path.normpath(target_path))
+
+        # Find the matching drive root item
+        current_item = None
+        for i in range(self.topLevelItemCount()):
+            root_item = self.topLevelItem(i)
+            root_path = root_item.data(0, Qt.ItemDataRole.UserRole)
+            if not root_path:
+                continue
+            norm_root = os.path.normcase(os.path.normpath(root_path))
+            if norm_target == norm_root or norm_target.startswith(norm_root.rstrip("\\/") + os.sep):
+                current_item = root_item
+                break
+
+        if current_item is None:
+            return
+
+        root_path = os.path.normpath(current_item.data(0, Qt.ItemDataRole.UserRole))
+        rel = os.path.relpath(os.path.normpath(target_path), root_path)
+        parts = [] if rel == "." else rel.split(os.sep)
+
+        # Expand root so its immediate children are populated
+        if not current_item.isExpanded():
+            current_item.setExpanded(True)
+            self.on_expand(current_item)
+
+        for part in parts:
+            next_item = None
+            for idx in range(current_item.childCount()):
+                child = current_item.child(idx)
+                child_path = child.data(0, Qt.ItemDataRole.UserRole)
+                if child_path == "dummy":
+                    continue
+                if os.path.normcase(os.path.basename(child_path)) == os.path.normcase(part):
+                    next_item = child
+                    break
+
+            if next_item is None:
+                break
+
+            self.update_item_style(next_item, next_item.data(0, Qt.ItemDataRole.UserRole))
+            current_item = next_item
+            if not current_item.isExpanded():
+                current_item.setExpanded(True)
+                self.on_expand(current_item)
 
     def populate_roots(self):
         for drive in QDir.drives():
@@ -412,7 +471,7 @@ class MainWindow(QDialog):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Prediction Menu")
-        self.resize(400, 650)
+        self.resize(500, 650)
 
         self.dataset_dir = Paths.DATASET_DIR
         self.latest_model_path = None
@@ -442,7 +501,8 @@ class MainWindow(QDialog):
         self.clear_all_btn.clicked.connect(self.tree.clear_all_states)
         control_layout.addWidget(self.clear_all_btn)
 
-        self.status_label = QLabel(f"Choose your category folders to begin. (Right-click)\n\nA subcategory will be excluded from the main category.")
+        c_count, e_count = self.tree._selection_counts()
+        self.status_label = QLabel(f"Choose your category folders to begin. (Right-click)\n\nA subcategory will be excluded from the main category.\n\nCurrently selected {c_count}, and excluded {e_count} folders")
         self.status_label.setWordWrap(True)
         control_layout.addWidget(self.status_label)
         control_layout.addStretch()
