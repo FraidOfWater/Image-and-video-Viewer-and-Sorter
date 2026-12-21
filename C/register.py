@@ -15,6 +15,7 @@ if not os.path.isfile(icons_rc_path):
     raise FileNotFoundError(f"icons.rc not found: {icons_rc_path}")
 
 # Defining icons.rc (1=default, 2=JPEG, 3=JPG, 4=PNG, 5=WEBP, 6=GIF, ..., 13=MJPEG)
+# Counterpart foudn in exe_icons.py, must edit it also.
 icon_map = {
     "jpeg": 2,
     "jpg": 3,
